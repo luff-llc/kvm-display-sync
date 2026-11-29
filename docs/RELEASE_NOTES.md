@@ -1,3 +1,11 @@
+# v0.1.2 — Remember display positions
+
+- Save the last extended layout while the KVM is on the Mac.
+- Restore both display positions and the primary display when switching back. Keep the saved arrangement until recovery is verified.
+- If you already use the login service, run setup again in the updated app or CLI to replace its installed helper.
+
+---
+
 # v0.1.1 — Typecase interface and Anchor icon
 
 - LUFF Typecase styling with a content-seeded backdrop, serif monitor identity, and floating glass controls.

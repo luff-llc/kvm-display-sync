@@ -90,13 +90,14 @@ final class Daemon {
         }
         let desired = watcher.isPresent
         let actual = actuator.isConnected() ?? applied
-        if let actual, actual == desired {
-            if reason != "periodic" { Log.debug("in sync (kvm-on-mac=\(desired))") }
-            consecutiveFailures = 0
-            return
-        }
-        Log.info("KVM \(desired ? "on Mac" : "away"), display \(actual.map { $0 ? "connected" : "disconnected" } ?? "unknown") -> \(desired ? "connect" : "disconnect") [\(reason)]")
         do {
+            if actual == desired, !(desired && actuator.needsRecovery()) {
+                try actuator.observeSynchronizedState(connected: desired)
+                if reason != "periodic" { Log.debug("in sync (kvm-on-mac=\(desired))") }
+                consecutiveFailures = 0
+                return
+            }
+            Log.info("KVM \(desired ? "on Mac" : "away"), display \(actual.map { $0 ? "connected" : "disconnected" } ?? "unknown") -> \(desired ? "connect" : "disconnect") [\(reason)]")
             if desired {
                 try actuator.connect()
             } else {
@@ -195,7 +196,7 @@ final class Daemon {
 
     private func shutdown() {
         Log.info("shutting down")
-        if (actuator.isConnected() ?? applied) == false {
+        if (actuator.isConnected() ?? applied) == false || actuator.needsRecovery() {
             // Don't leave the display stranded in a disconnected state when we go away.
             do {
                 try actuator.connect()

@@ -11,10 +11,14 @@ protocol Actuator {
     /// What the display is doing right now, read from the system: true = connected, false = disconnected,
     /// nil = this actuator cannot tell (the daemon then falls back to remembering what it last applied).
     func isConnected() -> Bool?
+    func observeSynchronizedState(connected: Bool) throws
+    func needsRecovery() -> Bool
 }
 
 extension Actuator {
     func isConnected() -> Bool? { nil }
+    func observeSynchronizedState(connected: Bool) throws {}
+    func needsRecovery() -> Bool { false }
 }
 
 enum ActuatorError: Error, CustomStringConvertible {
@@ -155,47 +159,85 @@ final class MirrorActuator: Actuator {
         self.selector = selector
     }
 
+    func observeSynchronizedState(connected: Bool) throws {
+        if connected {
+            if let external = try? selector.external(), let builtin = Displays.builtin(),
+               let layout = MirrorLayout(external: external, builtin: builtin) {
+                try State.saveMirrorLayout(layout)
+            }
+        } else if var saved = State.mirrorLayout, !saved.restorePending {
+            saved.restorePending = true
+            try State.saveMirrorLayout(saved)
+        }
+    }
+
     func disconnect() throws {
-        guard let ext = Displays.external(vendor: selector.vendor, model: selector.model, serial: selector.serial) else {
-            // Monitors that drop the DP link on switch are removed by macOS itself; nothing left to do.
-            Log.info("external display not online; already disconnected")
+        guard let external = try? selector.external() else {
+            try observeSynchronizedState(connected: false)
             return
         }
         guard let builtin = Displays.builtin() else { throw ActuatorError.builtinDisplayNotFound }
-        if ext.mirrorOf == builtin.id {
-            Log.info("display \(ext.id) already mirroring built-in; nothing to do")
-            return
+        // Prefer the last settled layout, captured before the USB switch began.
+        if var layout = savedLayout(for: external) ?? MirrorLayout(external: external, builtin: builtin) {
+            layout.restorePending = true
+            try State.saveMirrorLayout(layout)
         }
-        let record = DisabledDisplay(
-            id: ext.id, wasMain: ext.isMain,
-            originX: Int32(ext.bounds.origin.x), originY: Int32(ext.bounds.origin.y),
-            builtinOriginX: Int32(builtin.bounds.origin.x), builtinOriginY: Int32(builtin.bounds.origin.y))
-        try configure("mirror \(ext.id) onto \(builtin.id)") { config in
-            CGConfigureDisplayMirrorOfDisplay(config, ext.id, builtin.id)
+        guard external.mirrorOf != builtin.id else { return }
+        try configure("mirror \(external.id) onto \(builtin.id)") { config in
+            CGConfigureDisplayMirrorOfDisplay(config, external.id, builtin.id)
         }
-        State.disabled = record
     }
 
     func connect() throws {
-        let ext = try selector.external()
-        if ext.mirrorOf == kCGNullDirectDisplay {
-            Log.info("display \(ext.id) not mirrored; nothing to do")
-            State.disabled = nil
-            return
+        let external = try selector.external()
+        let wasMirrored = external.mirrorOf != kCGNullDirectDisplay
+        let saved = savedLayout(for: external)
+        let legacy = State.disabled.flatMap { $0.id == external.id ? $0 : nil }
+        let arrangement = saved?.arrangement ?? legacy
+
+        if wasMirrored {
+            if let arrangement, saved?.restorePending != true {
+                try State.saveMirrorLayout(MirrorLayout(external: external, arrangement: arrangement, restorePending: true))
+            }
+            try configure("unmirror \(external.id)") { config in
+                CGConfigureDisplayMirrorOfDisplay(config, external.id, kCGNullDirectDisplay)
+            }
         }
-        try configure("unmirror \(ext.id)") { config in
-            CGConfigureDisplayMirrorOfDisplay(config, ext.id, kCGNullDirectDisplay)
+
+        if let arrangement, wasMirrored || saved?.restorePending == true || legacy != nil {
+            let fresh = try selector.external()
+            guard let builtin = Displays.builtin() else { throw ActuatorError.builtinDisplayNotFound }
+            guard MirrorLayout.isExtended(external: fresh, builtin: builtin) else {
+                throw ActuatorError.cg("waiting for extended display layout", .cannotComplete)
+            }
+            if !arrangement.matches(external: fresh, builtin: builtin) {
+                try applyArrangement(ext: fresh, builtin: builtin, record: arrangement)
+                guard let restoredExternal = try? selector.external(), let restoredBuiltin = Displays.builtin(),
+                      MirrorLayout.isExtended(external: restoredExternal, builtin: restoredBuiltin),
+                      arrangement.matches(external: restoredExternal, builtin: restoredBuiltin) else {
+                    throw ActuatorError.cg("waiting for saved display positions", .cannotComplete)
+                }
+            }
+            try State.saveMirrorLayout(MirrorLayout(external: fresh, arrangement: arrangement, restorePending: false))
+            if legacy != nil { State.disabled = nil }
+        } else {
+            try observeSynchronizedState(connected: true)
         }
-        Thread.sleep(forTimeInterval: 0.5)
-        if let record = State.disabled, let fresh = Displays.external(vendor: selector.vendor, model: selector.model, serial: selector.serial) {
-            restoreArrangement(ext: fresh, record: record)
-        }
-        State.disabled = nil
     }
 
     func isConnected() -> Bool? {
-        guard let ext = Displays.external(vendor: selector.vendor, model: selector.model, serial: selector.serial) else { return false }
-        return ext.mirrorOf == kCGNullDirectDisplay
+        guard let external = try? selector.external() else { return false }
+        return external.isActive && external.mirrorOf == kCGNullDirectDisplay
+    }
+
+    func needsRecovery() -> Bool {
+        guard let external = try? selector.external() else { return false }
+        return savedLayout(for: external)?.restorePending == true || State.disabled?.id == external.id
+    }
+
+    private func savedLayout(for external: DisplayInfo) -> MirrorLayout? {
+        guard let saved = State.mirrorLayout, saved.belongs(to: external) else { return nil }
+        return saved
     }
 
     private func configure(_ label: String, _ body: (CGDisplayConfigRef) -> CGError) throws {
@@ -265,15 +307,22 @@ func restoreArrangement(ext: DisplayInfo, record: DisabledDisplay) {
     let alreadyRight = record.matches(external: ext, builtin: builtin)
     if alreadyRight { return }
     do {
-        try displayTransaction("restore arrangement (external main=\(record.wasMain))") { config in
-            // Whichever display sits at 0,0 becomes main.
-            var err = CGConfigureDisplayOrigin(config, ext.id, record.originX, record.originY)
-            guard err == .success else { throw ActuatorError.cg("CGConfigureDisplayOrigin(external)", err) }
-            err = CGConfigureDisplayOrigin(config, builtin.id, record.builtinOriginX, record.builtinOriginY)
-            guard err == .success else { throw ActuatorError.cg("CGConfigureDisplayOrigin(builtin)", err) }
-        }
+        try applyArrangement(ext: ext, builtin: builtin, record: record)
     } catch {
         Log.error("arrangement restore failed (display is still usable): \(error)")
+    }
+}
+
+private func applyArrangement(ext: DisplayInfo, builtin: DisplayInfo, record: DisabledDisplay) throws {
+    try displayTransaction("restore arrangement (external main=\(record.wasMain))") { config in
+        let external = (ext.id, record.originX, record.originY)
+        let internalDisplay = (builtin.id, record.builtinOriginX, record.builtinOriginY)
+        // Quartz designates the display at (0,0) as primary.
+        let positions = record.wasMain ? [external, internalDisplay] : [internalDisplay, external]
+        for (id, x, y) in positions {
+            let error = CGConfigureDisplayOrigin(config, id, x, y)
+            guard error == .success else { throw ActuatorError.cg("CGConfigureDisplayOrigin(\(id))", error) }
+        }
     }
 }
 
